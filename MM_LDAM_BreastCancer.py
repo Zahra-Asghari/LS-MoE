@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # coding: utf-8
-
+# Source code of LS-MoE is here :)
 
 import os
 os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
