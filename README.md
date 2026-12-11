@@ -3,7 +3,7 @@
 
 LS-MoE predicts a BI-RADS ≥4 assessment, i.e. a biopsy recommendation, from paired mammography (MG) and ultrasound (US). A label-dependent router weighs MG, US and joint experts for each patient. The radiology report is used only during training: a cross-fitted report teacher gives soft labels, the report's MG and US sections give routing targets, and a local LLM (Qwen2.5-7B-Instruct) turns each masked report into 15 BI-RADS lexicon findings. At test time the model needs only the images and returns the risk, the expert weights, the predicted findings and occlusion maps.
 
-![Overview](figures/overview.png)
+![Overview](figures/Architecture.png)
 
 ## Data
 
