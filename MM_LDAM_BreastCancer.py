@@ -1,58 +1,7 @@
 #!/usr/bin/env python
 # coding: utf-8
 
-# PYTHONHASHSEED=3 python -u MM_LDAM_BreastCancer_v11_two_experts.py 2>&1 | tee v11.log
-#
-# v11: identical to the two-expert v9 script up to section 12b (same OUT_DIR, so every finished run is loaded from
-# its cache and all earlier results stay the same). New sections, in order of running time:
-#   13) reader-study package for a radiologist (20 out-of-fold cases, original images + explanation card)
-#   14) report supervision with three fusion methods (one new experiment: concatenation without the report)
-#   15) sensitivity analysis (one hyperparameter at a time; 12 settings x 3 splits)
-# Each of them can be switched off with RUN_READER_STUDY / RUN_REPORT_EFFECT / RUN_SENSITIVITY.
-#
-# v10: controlled two-imaging-expert variant of v9.
-# Only MG and US contribute prediction logits in moe_mgus mode.
-# Joint context is retained for routing and auxiliary report supervision.
-# Separate output directory prevents reuse of four-expert predictions/checkpoints.
-# Frozen feature caches remain shared with v9.
 
-# # Two-expert variant: language-supervised multimodal experts for BI-RADS ≥ 4
-
-# **Proposed method (one model):**
-# 1. Every MG and US image is encoded by a frozen DINOv2 and summarised by label-dependent attention.
-# 2. The modalities are fused by a **label-dependent mixture of experts** with two experts: MG and US.
-# 3. **The report supervises training only**, in four ways:
-#    - (a) cross-fitted distillation from a report teacher
-#    - (b) image-report alignment
-#    - (c) routing guided by the MG and US sections of the report
-#    - (d) a local LLM (Qwen2.5-7B-Instruct) extracts 15 structured BI-RADS lexicon findings from every masked report, and the image model learns to predict them from the pixels.
-# 4. At test time only the images enter the model.
-# 
-# **Confirmatory evaluation:** all runs use **new outer splits** (seeds 11, 12, 13) that were not used for any design decision. The only comparisons are with the published method on this dataset (Nouman & Haraguchi 2026, re-implemented on the same encoders) and the necessary ablations.
-
-# ## 0) Libraries and folder structure
-# 
-# Expected structure. Place the notebook **next to** the data folder (or change `DATA_DIR` in the settings cell):
-# ```
-# project/
-# ├── MM_LDAM_BreastCancer.ipynb
-# └── Breast Cancer Project/
-#     ├── BCMID_annotations.tsv      (or an Excel .xlsx file; both are supported)
-#     ├── 0103y17/
-#     │   ├── Mammogram/0103y17_L_CC_3.png, 0103y17_L_MLO_2.png, ...
-#     │   ├── Ultrasound/0103y17_US_L_1.png, ...
-#     │   └── 0103y17_US_MG_Report.pdf
-#     └── ...
-# ```
-# The first run downloads the pretrained weights from Hugging Face (Bio_ClinicalBERT about 440 MB, DINOv2-Base about 350 MB).
-
-# In[1]:
-
-
-# Installs any missing package into THIS kernel's Python (works in Anaconda / Windows too).
-# torch is not installed automatically: for a GPU install the CUDA build from https://pytorch.org
-# Reproducibility configuration: set before importing PyTorch or initializing CUDA.
-# For complete Python hash determinism, launch with PYTHONHASHSEED=42.
 import os
 os.environ["CUBLAS_WORKSPACE_CONFIG"] = ":4096:8"
 
@@ -104,7 +53,6 @@ print("torch", torch.__version__, "| device:", DEVICE)
 
 
 # ## 1) Settings
-# All important parameters are here. Changing feature-extraction parameters (models, image size, `TEXT_MODE`) builds a new cache; training parameters do not.
 
 # In[3]:
 
@@ -1007,23 +955,6 @@ print("findings source:", ATTR_SOURCE); display(FIND_TABLE.round(3))
 
 
 # ## 7) Model: MM-LDAM with a label-dependent mixture of experts
-# **Base (LDAM, Eqs. 1-4):** label-dependent attention over text tokens and image patches, then `z_text ⊕ z_MG ⊕ z_US → f6 → f7` (concatenation fusion).
-# 
-# **LD-MoE:** the experts are the per-modality heads on z_m and the joint expert f7(f6(·)). For every label l and expert e:
-# 
-# $$s_{e,l}=\frac{\langle W^g_e\,[u_e;\,h],\;Y_l\rangle}{\sqrt{F}}+b_e,\qquad g_{e,l}=\mathrm{softmax}_e(s_{e,l})\ \text{(present experts only)},\qquad \hat y_l=\sigma\Big(\sum_e g_{e,l}\,o_{e,l}\Big)$$
-# 
-# where u_e is the representation of expert e, h the joint representation of all modalities (so the router can, for example, trust US more when the mammogram is dense) and Y_l the label-name embedding of LDAM.
-# 
-# **Mask-aware fusion (comparison):** $f=\frac{\sum_m b_m z_m}{\max(\sum_m b_m,1)}$ followed by a linear head (Nouman & Haraguchi 2026).
-# 
-# **Ordinal supervision (optional candidate):** $\hat q_k=\sigma(w_k^\top h)$ for $k=1..5$ with target $\mathbb 1[\text{BI-RADS}>k]$ (training only).
-# 
-# **Joint expert (two options):** an MLP on the concatenation (f7∘f6 in LDAM) or the mask-aware mean of the modality representations with a linear head (`moe_avg`).
-# 
-# **Report-guided routing:** from the **calibrated**, out-of-fold probabilities of two section teachers, $\ell_m=\log p_m(y)$, the target is $t=\sigma((\ell_{MG}-\ell_{US})/\tau)$, and $\mathrm{BCE}\big(g_{MG}/(g_{MG}+g_{US}),\,t\big)$ is added with weight `GATE_W` (training only).
-# 
-# **v10:** experts = MG and US (`moe_mgus`). An auxiliary head on h predicts the LLM-extracted findings, $\mathcal{L}_{find}=\mathrm{BCE}(\sigma(W_f h), a)$, only for available findings and only during training.
 
 # In[15]:
 
@@ -1216,10 +1147,6 @@ for _f, _o in (("concat", False), ("avg", False), ("moe_mgus", False)):
 
 
 # ## 8) Training and evaluation protocol
-# - **Outer loop:** five-fold `StratifiedGroupKFold` with group = patient; the folds are the same for all experiments, so comparisons are paired.
-# - **Within each fold:** `N_SEEDS` models, each with its own seed and inner-validation split (used for early stopping, Platt calibration and the Youden threshold). The final prediction is the mean of the calibrated probabilities. The test fold plays no role in any choice.
-# - **Teacher (for distillation):** in every outer fold the training patients are split into `TEACHER_FOLDS` parts; a teacher trained on the other parts gives the soft labels of each part (cross-fitting). Test patients are never seen by a teacher.
-# - The results of every experiment are saved in `outputs_mmldam_two_experts/oof/`; if a run is interrupted, finished experiments are not repeated.
 
 # In[ ]:
 
@@ -1542,17 +1469,6 @@ print("training functions ready")
 
 
 # ## 9) Experiments
-# | key | what |
-# |---|---|
-# | `ours` | **proposed method** (MG+US at test time) |
-# | `nouman` | fusion of Nouman & Haraguchi 2026, the only published MG+US work on BCMID, re-implemented on the same encoders and folds |
-# | `ours_norep` | same architecture without any report signal (contribution of the report and the LLM) |
-# | `ours_noattr` | without the LLM findings (contribution of the LLM) |
-# | `ours_mg`, `ours_us` | proposed method with one modality (contribution of each modality) |
-# | `ours_fixcat`, `ours_fixavg` | **v9:** the same report supervision, but a fixed fusion (concatenation / mean) instead of the mixture of experts; also tested with MG only and US only |
-# 
-# Experiments run in order of priority (first `ours` and `nouman` on all splits), so the main comparison is ready if a run is interrupted. Expected time on a GPU is about 4 hours (3 splits for the primary cohort and 1 split for all patients). Results are cached, and a new run resumes where the last one stopped.
-
 # In[ ]:
 
 
@@ -2245,26 +2161,6 @@ for hid in h_.index:
 print(f"  H1-H3 all as expected: {bool(h_['as expected'].all())}")
 
 
-# ## What to send back
-# 1. LLM findings table (`findings_extraction.csv`): prevalence of the findings and agreement of the LLM with the rules
-# 2. The results tables (`v7_summary_p.csv`, `v7_comparisons_p.csv`, and the same two for `all`)
-# 3. The confidence intervals (`v7_ci_p.csv`, `v7_ci_differences_p.csv`, the same two for `all`, and `v7_table_ci.tex`)
-# 4. XAI outputs: findings predicted from the pixels, routing weights and the patch-deletion test
-# 5. The figures `v7_fig_results` and `v7_fig_cases`, and `v7_table_main.tex`
-# 6. **v9:** `v7_summary_p.csv` / `v7_ci_p.csv` again (they now include the two fixed-fusion rows), `v9_missing_modality.csv`,
-#    `v9_routing_findings.csv`, the figures `v9_fig_routing` and `v9_fig_routing_all`, and the log (`v9.log`)
-
-
-# ## 13) Reader study package (v11): 20 out-of-fold cases for a radiologist
-# Cases are drawn at random from the out-of-fold predictions of the first outer split (the split whose models are saved),
-# five per outcome of the model's decision. Every page shows the original images of one examination (mammograms with
-# their polarity corrected, otherwise as stored) next to the explanation card of LS-MoE. With `READER_BLIND = True` the
-# card hides the true outcome, the BI-RADS category and the report column, so the radiologist judges the images and the
-# explanation only. Output in `outputs_mmldam_two_experts/reader_study/`:
-#   reader_study_cases.pdf        -> send to the radiologist (instructions on page 1, one case per page)
-#   reader_study_ratings.xlsx     -> send to the radiologist (one row per case)
-#   reader_study_key.csv          -> keep; links every case number to the examination and its true outcome
-# When the filled sheet comes back, save it as `reader_study/reader_study_ratings_filled.xlsx` and run this cell again.
 
 # In[ ]:
 
@@ -2508,13 +2404,7 @@ if RUN_REPORT_EFFECT:
     (OUT_DIR / "v11_table_report_effect.tex").write_text("\n".join(L_), encoding="utf-8"); print("\n".join(L_))
 
 
-# ## 15) Sensitivity analysis (v11, reviewer comment)
-# One hyperparameter of LS-MoE is changed at a time, to half and to twice its value (temperature 1 and 4, modality
-# dropout 0.1 and 0.3); all others keep the values that were fixed before the experiments. Every setting is trained and
-# tested with the full protocol on the primary cohort (same outer splits, folds, seeds and inner validation as LS-MoE),
-# so each setting costs as much as one LS-MoE run per split. The default setting is the LS-MoE run of section 9.
-# Splits are the outer loop, so a stopped run already has every setting on the first split; results are cached and an
-# interrupted run resumes where it stopped.
+# ## 15) Sensitivity analysis 
 
 # In[ ]:
 
@@ -2596,8 +2486,3 @@ if RUN_SENSITIVITY:
           f"supervision ({nr_auc:.3f}). Largest change from the default: {np.abs(allv - d_auc).max():.3f}.")
 
 
-# ## What to send back (v11)
-# 1. `reader_study/` : keep `reader_study_key.csv`; send `reader_study_cases.pdf` and `reader_study_ratings.xlsx` to the radiologist
-# 2. `v11_report_effect.csv` and `v11_table_report_effect.tex`
-# 3. `v11_sensitivity.csv` and `v11_table_sensitivity.tex`
-# 4. the log (`v11.log`)
